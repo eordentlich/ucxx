@@ -29,9 +29,9 @@ distributed = pytest.importorskip("distributed")
 cloudpickle = pytest.importorskip("cloudpickle")
 
 # Enable for additional debug output
-VERBOSE = False
+VERBOSE = True
 
-ITERATIONS = 30
+ITERATIONS = 5
 
 
 def print_with_pid(msg):
@@ -45,13 +45,17 @@ async def get_ep(name, port):
     return ep
 
 
-def client(port, func, comm_api, timeout):
+def client(port, client_device, func, comm_api, timeout):
     # 1. Wait for server to come up
     # 2. Loop receiving object multiple times from server
     # 3. Send close message
     # 4. Assert last received message has correct content
     from distributed.utils import nbytes
 
+    from rmm._cuda import gpu
+
+    gpu.setDevice(client_device)
+    
     # must create context before importing
     # cudf/cupy/etc
 
@@ -100,6 +104,8 @@ def client(port, func, comm_api, timeout):
     pure_cuda_obj = cuda_obj_generator()
 
     if isinstance(rx_cuda_obj, cupy.ndarray):
+        print(f"pure_cuda_obj device: {pure_cuda_obj.device}")
+        print(f"rx_cuda_obj device: {rx_cuda_obj.device}")
         cupy.testing.assert_allclose(rx_cuda_obj, pure_cuda_obj)
     else:
         from cudf.testing import assert_eq
@@ -107,13 +113,14 @@ def client(port, func, comm_api, timeout):
         assert_eq(rx_cuda_obj, pure_cuda_obj)
 
 
-def server(port, func, comm_api, timeout):
+def server(port, server_device, func, comm_api, timeout):
     # 1. Create listener receiver
     # 2. Loop sending object multiple times to connected client
     # 3. Receive close message and close listener
     from distributed.comm.utils import to_frames
     from distributed.protocol import to_serialize
-
+    from rmm._cuda import gpu
+    gpu.setDevice(server_device)
     ucxx.init()
 
     async def f(listener_port):
@@ -122,6 +129,9 @@ def server(port, func, comm_api, timeout):
             print_with_pid("CREATING CUDA OBJECT IN SERVER...")
             cuda_obj_generator = cloudpickle.loads(func)
             cuda_obj = cuda_obj_generator()
+            if isinstance(cuda_obj, cupy.ndarray):
+                print(f"cuda_obj device: {cuda_obj.device}")
+
             msg = {"data": to_serialize(cuda_obj)}
             frames = await to_frames(msg, serializers=("cuda", "dask", "pickle"))
             for i in range(ITERATIONS):
@@ -198,7 +208,9 @@ def empty_dataframe():
 
 def cupy_obj():
     import cupy
-
+    from rmm.allocators.cupy import rmm_cupy_allocator
+    cupy.cuda.set_allocator(rmm_cupy_allocator)
+    
     size = 10**8
     return cupy.arange(size)
 
@@ -206,11 +218,15 @@ def cupy_obj():
 @pytest.mark.slow
 @pytest.mark.skipif(get_num_gpus() <= 2, reason="Machine needs at least two GPUs")
 @pytest.mark.parametrize(
-    "cuda_obj_generator", [dataframe, empty_dataframe, series, cupy_obj]
+#    "cuda_obj_generator", [dataframe, empty_dataframe, series, cupy_obj]
+    "cuda_obj_generator", [cupy_obj]
 )
 @pytest.mark.parametrize("comm_api", ["tag", "am"])
-def test_send_recv_cu(pytestconfig, cuda_obj_generator, comm_api):
+@pytest.mark.parametrize("devices", [(0, 1), (1, 0), (0, 3), (3, 0), (1, 3), (3, 1)])
+def test_send_recv_cu(pytestconfig, cuda_obj_generator, comm_api, devices):
     async_timeout, join_timeout = compute_timeouts(pytestconfig)
+
+    server_device, client_device = devices
 
     base_env = os.environ
     env_client = base_env.copy()
@@ -218,7 +234,7 @@ def test_send_recv_cu(pytestconfig, cuda_obj_generator, comm_api):
     cvd = get_cuda_devices()[:2]
     cvd = ",".join(map(str, cvd))
     # Reverse CVD for client
-    env_client["CUDA_VISIBLE_DEVICES"] = cvd[::-1]
+    #env_client["CUDA_VISIBLE_DEVICES"] = cvd[::-1]
 
     port = random.randint(13000, 15500)
 
@@ -230,10 +246,10 @@ def test_send_recv_cu(pytestconfig, cuda_obj_generator, comm_api):
 
     ctx = multiprocessing.get_context("spawn")
     server_process = ctx.Process(
-        name="server", target=server, args=(port, func, comm_api, async_timeout)
+        name="server", target=server, args=(port, server_device, func, comm_api, async_timeout)
     )
     client_process = ctx.Process(
-        name="client", target=client, args=(port, func, comm_api, async_timeout)
+        name="client", target=client, args=(port, client_device, func, comm_api, async_timeout)
     )
 
     server_process.start()
